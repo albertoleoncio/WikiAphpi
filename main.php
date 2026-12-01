@@ -139,6 +139,20 @@ class WikiAphpiLogged implements WikiAphpiInterface
      */
     public function performRequest(array $params, bool $isPost, array $headers = []): array
     {
+        return $this->performRequestWithRetry($params, $isPost, $headers, true);
+    }
+
+    /**
+     * Sends a request and optionally retries it after reauthenticating.
+     *
+     * @param array $params The parameters to include in the request.
+     * @param bool $isPost Whether the request should be a POST request.
+     * @param array $headers Optional request headers.
+     * @param bool $retryOnAuthFailure Whether to reauthenticate once on assertuserfailed.
+     * @return array The response from the API.
+     */
+    private function performRequestWithRetry(array $params, bool $isPost, array $headers, bool $retryOnAuthFailure): array
+    {
         $url = $this->endpoint;
         if ($this->curlHandle === null) {
             $this->curlHandle = curl_init();
@@ -186,7 +200,28 @@ class WikiAphpiLogged implements WikiAphpiInterface
             throw new InvalidArgumentException("Error decoding JSON. API' format is JSON?");
         }
 
+        if (
+            $retryOnAuthFailure &&
+            !$isLoginRequest &&
+            ($result2['error']['code'] ?? null) === 'assertuserfailed'
+        ) {
+            $this->resetSession();
+            $this->login();
+            return $this->performRequestWithRetry($params, $isPost, $headers, false);
+        }
+
         return $result2;
+    }
+
+    /**
+     * Discards the current cURL handle and its in-memory cookies.
+     */
+    private function resetSession()
+    {
+        if ($this->curlHandle !== null) {
+            curl_close($this->curlHandle);
+            $this->curlHandle = null;
+        }
     }
 
 
@@ -197,40 +232,51 @@ class WikiAphpiLogged implements WikiAphpiInterface
      */
     private function login()
     {
-        //Verifica maxlag e coleta token para login
-        $token_params = [
-            "action"    => "query",
-            "meta"      => "tokens",
-            "type"      => "login",
-            "format"    => "json",
-            "maxlag"    => "5"
-        ];
-        $token_api = $this->performRequest($token_params, false);
-        $token = $token_api["query"]["tokens"]["logintoken"] ?? false;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            //Verifica maxlag e coleta token para login
+            $token_params = [
+                "action"    => "query",
+                "meta"      => "tokens",
+                "type"      => "login",
+                "format"    => "json",
+                "maxlag"    => "5"
+            ];
+            $token_api = $this->performRequest($token_params, false);
+            $token = $token_api["query"]["tokens"]["logintoken"] ?? false;
 
-        //Interrompe script caso ocorra erro na obtenção do token de login
-        if ($token === false) {
-            throw new ContentRetrievalException($token_api);
-        }
+            //Interrompe script caso ocorra erro na obtenção do token de login
+            if ($token === false) {
+                throw new ContentRetrievalException($token_api);
+            }
 
-        //Executa login
-        $login_params = [
-            "action"        => "login",
-            "lgname"        => $this->userAPI,
-            "lgpassword"    => $this->passAPI,
-            "lgtoken"       => $token,
-            "format"        => "json"
-        ];
-        $login_api = $this->performRequest($login_params, true);
-        $logged_username = $login_api["login"]["lgusername"] ?? false;
+            //Executa login
+            $login_params = [
+                "action"        => "login",
+                "lgname"        => $this->userAPI,
+                "lgpassword"    => $this->passAPI,
+                "lgtoken"       => $token,
+                "format"        => "json"
+            ];
+            $login_api = $this->performRequest($login_params, true);
+            $logged_username = $login_api["login"]["lgusername"] ?? false;
 
-        //Interrompe script caso login não tenha ocorrido
-        if ($logged_username === false) {
+            if ($logged_username !== false) {
+                return $logged_username;
+            }
+
+            $reason = $login_api["login"]["reason"] ?? '';
+            if (
+                $attempt === 0 &&
+                is_string($reason) &&
+                strpos($reason, 'Unable to continue login. Your session most likely timed out.') !== false
+            ) {
+                $this->resetSession();
+                continue;
+            }
+
+            //Interrompe script caso login não tenha ocorrido
             throw new ContentRetrievalException($login_api);
         }
-
-        //Retorna nome de usuário logado
-        return $logged_username;
     }
 }
 
